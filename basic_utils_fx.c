@@ -211,8 +211,17 @@ extern const Word16 lag_window_48k[2][16];
 void lag_wind(Word16 r_h[], Word16 r_l[], Word16 m, Word32 sr, Word16 strength)
 {
     Word16 i;
+    Word16 lim;
     Word32 r, w, prod;
     const Word16 (*wnd)[16];
+
+    /* Strength indexes the [3]-deep FX tables below; reject
+     * out-of-range values instead of forming an OOB table pointer. */
+    if ((sr == 12800 || sr == 16000 || sr == 24000 || sr == 25600 ||
+         sr == 32000) && (strength < 0 || strength > 2))
+    {
+        return;
+    }
 
     /* Map sampling rate and strength to the matching FX table. */
     switch (sr)
@@ -241,7 +250,13 @@ void lag_wind(Word16 r_h[], Word16 r_l[], Word16 m, Word32 sr, Word16 strength)
         return;
     }
 
-    for (i = 0; i <= m; i++)
+    /* The FX lag-window tables are declared [2][16] (rom_com_fx.h),
+     * so index 16 (i == m == M) has no table entry; clamp the loop
+     * to the available entries instead of reading past wnd[1][15].
+     * (r[m] is then left unwindowed rather than windowed by the
+     * out-of-bounds value the previous loop read.) */
+    lim = (m < 15) ? m : 15;
+    for (i = 0; i <= lim; i++)
     {
         r = lag_compose(r_h[i], r_l[i]);
         w = lag_compose(wnd[0][i], wnd[1][i]);
@@ -428,16 +443,28 @@ void BASOP_cfft(Word32 *re, Word32 *im, Word16 sizeOfFft, Word16 s,
         /* TODO: link-unblock fallback.  Generic O(N^2) complex DFT using
          * floating-point twiddle factors.  Not bit-exact and not suitable
          * for real-time use, but it satisfies the ABI and lets the link
-         * proceed so that remaining symbol gaps can be exposed. */
-        double *dre = (double *)workBuffer;
-        double *dim = (double *)workBuffer + BASOP_CFFT_MAX_LENGTH;
+         * proceed so that remaining symbol gaps can be exposed.
+         *
+         * Scratch layout: results are accumulated in double registers
+         * (inputs are read strided and left untouched during the
+         * accumulation phase) and stored as interleaved Word32
+         * re/im pairs in workBuffer, i.e. 2*n Word32 entries, which
+         * fits the 2*BASOP_CFFT_MAX_LENGTH contract for every
+         * n <= BASOP_CFFT_MAX_LENGTH.  (The previous layout cast
+         * workBuffer to double* and placed the imaginary part at
+         * +BASOP_CFFT_MAX_LENGTH doubles = +4800 bytes, exactly at
+         * the end of the buffer, overflowing on every write.) */
+        Word32 *out_re_im;
 
-        for (i = 0; i < n; i++)
+        if (n <= 0 || n > BASOP_CFFT_MAX_LENGTH || s <= 0)
         {
-            dre[i] = (double)re[i * s];
-            dim[i] = (double)im[i * s];
+            /* Cannot scratch the result within workBuffer (contract
+             * maximum is BASOP_CFFT_MAX_LENGTH); leave the input and
+             * *scale untouched rather than overrun the buffer. */
+            return;
         }
 
+        out_re_im = workBuffer;
         for (k = 0; k < n; k++)
         {
             double acc_re = 0.0;
@@ -447,16 +474,21 @@ void BASOP_cfft(Word32 *re, Word32 *im, Word16 sizeOfFft, Word16 s,
                 double theta = -2.0 * M_PI * (double)i * (double)k / (double)n;
                 double c = cos(theta);
                 double si = sin(theta);
-                acc_re += dre[i] * c - dim[i] * si;
-                acc_im += dre[i] * si + dim[i] * c;
+                acc_re += (double)re[i * s] * c - (double)im[i * s] * si;
+                acc_im += (double)re[i * s] * si + (double)im[i * s] * c;
             }
             /* Scale by 1/N to keep the result in the same ballpark as the
              * input magnitude; this is an approximation of the normalisation
              * that a real BASOP_cfft would apply through *scale. */
             acc_re /= (double)n;
             acc_im /= (double)n;
-            re[k * s] = saturate32((long long)acc_re);
-            im[k * s] = saturate32((long long)acc_im);
+            out_re_im[2 * k]     = saturate32((long long)acc_re);
+            out_re_im[2 * k + 1] = saturate32((long long)acc_im);
+        }
+        for (k = 0; k < n; k++)
+        {
+            re[k * s] = out_re_im[2 * k];
+            im[k * s] = out_re_im[2 * k + 1];
         }
 
         /* Leave scale unchanged for the fallback. */

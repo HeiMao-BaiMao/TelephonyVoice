@@ -76,6 +76,35 @@ static int bandwidth_to_enum(EVS_Bandwidth bw) {
     }
 }
 
+// Exact EVS primary bitrates accepted by the reference encoder/decoder
+// (brate_tbl in io_enc.c). The 5.90 kbps rate is the SC-VBR average rate;
+// it is a valid *configuration* request but never an emitted frame rate.
+static int is_supported_evs_bitrate(int bitrate_bps) {
+    switch (bitrate_bps) {
+        case 5900:  case 7200:  case 8000:  case 9600:  case 13200:
+        case 16400: case 24400: case 32000: case 48000: case 64000:
+        case 96000: case 128000:
+            return 1;
+        default:
+            return 0;
+    }
+}
+
+// Clear the per-frame indice list and counters. This is the sole reset of
+// the index state between frames (the reference encoder does not reset it
+// at frame start), so it must run on every path that consumes a frame,
+// including error paths that discard the encoded frame.
+static void clear_encoder_indices(Encoder_State* st) {
+    short i;
+    if (!st || !st->ind_list) return;
+    for (i = 0; i < MAX_NUM_INDICES; i++) {
+        st->ind_list[i].nb_bits = -1;
+    }
+    st->nb_bits_tot = 0;
+    st->next_ind = 0;
+    st->last_ind = -1;
+}
+
 int evs_max_bitstream_bytes(int sample_rate_hz) {
     // G.192 stream is one Word16 per bit plus a 2-word header.
     return (2 + MAX_BITS_PER_FRAME) * (int)sizeof(unsigned short);
@@ -93,7 +122,9 @@ EVS_Encoder* evs_enc_create(int sample_rate_hz, int bitrate_bps, EVS_Bandwidth m
 EVS_Encoder* evs_enc_create_ex(int sample_rate_hz, int bitrate_bps, EVS_Bandwidth max_bw,
                                const EVS_EncOptions* opts) {
     if (sample_rate_to_index(sample_rate_hz) < 0) return NULL;
-    if (bitrate_bps < 5900 || bitrate_bps > 128000) return NULL;
+    if (!is_supported_evs_bitrate(bitrate_bps)) return NULL;
+    int max_bw_enum = bandwidth_to_enum(max_bw);
+    if (max_bw_enum < 0) return NULL;
 
     // Resolve the effective options (defaults match the historical
     // evs_enc_create path: DTX / RF / SC-VBR all off, variable SID).
@@ -114,8 +145,42 @@ EVS_Encoder* evs_enc_create_ex(int sample_rate_hz, int bitrate_bps, EVS_Bandwidt
         }
     }
 
-    // ---- RF validation: only 13.2 kbps and >= 16 kHz input are accepted ----
-    if (local.rf_enable && (bitrate_bps != ACELP_13k20 || sample_rate_hz < 16000)) {
+    // ---- Clamp the bandwidth ceiling to the input sample rate ----
+    // (io_ini_enc(): Prevent st->max_bwidth from being higher than Fs/2.)
+    if (sample_rate_hz ==  8000 && max_bw_enum > NB)  max_bw_enum = NB;
+    if (sample_rate_hz == 16000 && max_bw_enum > WB)  max_bw_enum = WB;
+    if (sample_rate_hz == 32000 && max_bw_enum > SWB) max_bw_enum = SWB;
+
+    // ---- SC-VBR normalization (io_enc.c:341-351, 625-629) ----
+    // A request for 5.90 kbps auto-enables SC-VBR, and an explicit SC-VBR
+    // request is normalized the same way: the encoder core runs at
+    // 7.20 kbps (the 5.90 kbps figure is the average), and the bandwidth
+    // ceiling is capped to WB unless NB was requested. SC-VBR is only
+    // supported together with DTX; the reference CLI exits in that case,
+    // we fail creation cleanly instead. This normalization must happen
+    // before the encoder state is populated: feeding the reference an
+    // SC-VBR flag together with an arbitrary total_brate (e.g. 24.40 kbps)
+    // reaches decision-matrix paths that assume the 7.20 kbps core rate.
+    int effective_brate = bitrate_bps;
+    if (bitrate_bps == ACELP_5k90 || local.sc_vbr_enable) {
+        local.sc_vbr_enable = 1;
+        effective_brate = ACELP_7k20;
+        if (max_bw_enum != NB) max_bw_enum = WB;
+        if (!local.dtx_enable) return NULL;
+    }
+
+    // ---- NB rate cap (io_enc.c:656-660) ----
+    // NB mode (requested NB ceiling, or 8 kHz input after clamping above)
+    // supports at most 24.40 kbps. The reference CLI errors out here; we
+    // return NULL instead of initializing an unsupported mode.
+    if ((max_bw_enum == NB || sample_rate_hz == 8000) &&
+        effective_brate > ACELP_24k40) {
+        return NULL;
+    }
+
+    // ---- RF validation: only 13.2 kbps, >= 16 kHz input, non-NB ceiling ----
+    // (io_enc.c:334-338, 405-409; encoder.c:132 also disables RF for NB.)
+    if (local.rf_enable && (effective_brate != ACELP_13k20 || sample_rate_hz < 16000 || max_bw_enum == NB)) {
         // Disabling safely matches io_enc.c's "Reset RF parameters if NB
         // input_Fs" / "channel-aware mode is supported only at 13.20" paths.
         // Emit the reference CLI's diagnostic so callers notice the silent
@@ -132,13 +197,6 @@ EVS_Encoder* evs_enc_create_ex(int sample_rate_hz, int bitrate_bps, EVS_Bandwidt
         }
     }
 
-    // ---- SC-VBR validation: the reference CLI only enables it for 5.90 kbps
-    // and forces total_brate up to 7.20 kbps. Keep the caller's bitrate as-is
-    // here (we are a wrapper, not a CLI), but the encoder will still respect
-    // the bitrate we pass. We honour the flag conservatively: if enabled
-    // together with DTX we leave DTX as requested; the reference handles the
-    // interaction internally. ----
-
     EVS_Encoder* enc = (EVS_Encoder*)calloc(1, sizeof(EVS_Encoder));
     if (!enc) return NULL;
 
@@ -152,8 +210,8 @@ EVS_Encoder* evs_enc_create_ex(int sample_rate_hz, int bitrate_bps, EVS_Bandwidt
     // Mirror what io_ini_enc() would have done for the CLI, but only the
     // fields actually consulted by init_encoder() and evs_enc().
     enc->st->input_Fs        = sample_rate_hz;
-    enc->st->total_brate     = bitrate_bps;
-    enc->st->max_bwidth      = (short)bandwidth_to_enum(max_bw);
+    enc->st->total_brate     = effective_brate;
+    enc->st->max_bwidth      = (short)max_bw_enum;
     enc->st->Opt_AMR_WB      = 0;          // 0 = native EVS (not AMR-WB IO)
     enc->st->bitstreamformat = G192;
     enc->st->ind_list        = enc->ind_buf;
@@ -191,22 +249,32 @@ EVS_Encoder* evs_enc_create_ex(int sample_rate_hz, int bitrate_bps, EVS_Bandwidt
         enc->st->rf_fec_offset = 0;
     }
 
-    // ---- Apply SC-VBR option ----
+    // ---- Apply SC-VBR option (normalized above) ----
     enc->st->Opt_SC_VBR = local.sc_vbr_enable ? 1 : 0;
+    // Mirror io_ini_enc(), which sets last_Opt_SC_VBR together with the
+    // flag on the 5.90 kbps path. init_encoder() resets it to 0, exactly
+    // as it does for a reference-CLI-initialized encoder.
+    enc->st->last_Opt_SC_VBR = enc->st->Opt_SC_VBR;
 
-    // Pick codec mode the way the CLI does. The values follow cnst.h.
-    //   - 5.90k = SC-VBR (we treat as constant; not used here)
-    //   - 13.2k RF/LO = MODE2
-    //   - bitrates that need MODE2: 13.2k (HQ partial), 16.4k WB TBE, 24.4k WB BWE, 32k SWB TBE, 48k SWB BWE, 64k FB TBE, 96k FB BWE, 128k
-    //   - everything else at this point is MODE1
-    // Always start with MODE1; the encoder will adjust if needed.
-    enc->st->codec_mode = MODE1;
+    // ---- Codec mode selection: replicate io_ini_enc() exactly ----
+    // (io_enc.c:495-547, on the *normalized* total_brate.) Several
+    // bitrates must start in MODE2: starting them in MODE1 encodes the
+    // first frame(s) through the MODE1 signalling path (TBE/HQ bits are
+    // only written in MODE2), which the reference decoder -- selecting
+    // MODE2 from the frame length -- cannot parse reliably.
+    switch (effective_brate) {
+        case 9600:  case 16400: case 24400:
+        case 48000: case 96000: case 128000:
+            enc->st->codec_mode = MODE2;
+            break;
+        default:    // 7200 (incl. normalized SC-VBR), 8000, 13200, 32000, 64000
+            enc->st->codec_mode = MODE1;
+            break;
+    }
+    if (effective_brate == ACELP_13k20 && enc->st->Opt_RF_ON) {
+        enc->st->codec_mode = MODE2;
+    }
     enc->st->last_codec_mode = enc->st->codec_mode;
-
-    // Clamp max_bwidth to what the sample rate can carry (CLI does this).
-    if (sample_rate_hz ==  8000 && enc->st->max_bwidth > NB)  enc->st->max_bwidth = NB;
-    if (sample_rate_hz == 16000 && enc->st->max_bwidth > WB)  enc->st->max_bwidth = WB;
-    if (sample_rate_hz == 32000 && enc->st->max_bwidth > SWB) enc->st->max_bwidth = SWB;
 
     init_encoder(enc->st);
 
@@ -226,7 +294,7 @@ void evs_enc_destroy(EVS_Encoder* enc) {
 void evs_enc_set_rf(EVS_Encoder* enc, int rf_on, int rf_fec_offset, int rf_fec_indicator) {
     if (!enc || !enc->st) return;
 
-    if (rf_on && (enc->st->total_brate != ACELP_13k20 || enc->st->input_Fs < 16000)) {
+    if (rf_on && (enc->st->total_brate != ACELP_13k20 || enc->st->input_Fs < 16000 || enc->st->max_bwidth == NB)) {
         rf_on = 0;
     }
 
@@ -253,6 +321,7 @@ int evs_enc_process(EVS_Encoder* enc,
                     int* bitstream_used) {
     unsigned short stream[2 + MAX_BITS_PER_FRAME];
     unsigned short* pt_stream;
+    unsigned short* stream_end;
     short i, k, value, nb_bits;
     int mask, need;
 
@@ -265,32 +334,58 @@ int evs_enc_process(EVS_Encoder* enc,
     // the G.192 word stream directly, replicating the G192 branch of the
     // reference write_indices() (lib_com/bitstream.c) including its
     // post-write clearing of the index list and bit counters.
+    //
+    // Error handling: nb_bits_tot also bounds the fixed-size local stream
+    // buffer, so validate it before serializing. On ANY error below the
+    // encoded frame is discarded and the indice list is cleared: the
+    // reference encoder never resets the list at frame start, so an
+    // early return without clearing would leak this frame's indices into
+    // every subsequent frame (and push_indice() would eventually walk
+    // off the end of ind_buf).
+    if (!enc->st->ind_list || enc->st->nb_bits_tot < 0 ||
+        enc->st->nb_bits_tot > MAX_BITS_PER_FRAME) {
+        clear_encoder_indices(enc->st);
+        return EVS_ERROR;
+    }
     need = (2 + enc->st->nb_bits_tot) * (int)sizeof(unsigned short);
-    if (bitstream_max < need) return EVS_ERROR;
+    if (bitstream_max < need) {
+        clear_encoder_indices(enc->st);
+        return EVS_ERROR;
+    }
 
     pt_stream = stream;
+    stream_end = stream + 2 + enc->st->nb_bits_tot;
     *pt_stream++ = SYNC_GOOD_FRAME;
     *pt_stream++ = (unsigned short)enc->st->nb_bits_tot;
 
     for (i = 0; i < MAX_NUM_INDICES; i++) {
         value   = enc->st->ind_list[i].value;
         nb_bits = enc->st->ind_list[i].nb_bits;
-        if (nb_bits != -1) {
-            // mask from MSB to LSB
-            mask = 1 << (nb_bits - 1);
-            for (k = 0; k < nb_bits; k++) {
-                *pt_stream++ = (value & mask) ? G192_BIN1 : G192_BIN0;
-                mask >>= 1;
+        if (nb_bits == -1) continue;
+        if (nb_bits == 0) continue;   // no bits; also avoids 1 << -1 below
+        if (nb_bits < 0 || nb_bits > 30) {
+            clear_encoder_indices(enc->st);
+            return EVS_ERROR;
+        }
+        // mask from MSB to LSB
+        mask = 1 << (nb_bits - 1);
+        for (k = 0; k < nb_bits; k++) {
+            if (pt_stream >= stream_end) {
+                clear_encoder_indices(enc->st);
+                return EVS_ERROR;
             }
+            *pt_stream++ = (value & mask) ? G192_BIN1 : G192_BIN0;
+            mask >>= 1;
         }
     }
-
-    for (i = 0; i < MAX_NUM_INDICES; i++) {
-        enc->st->ind_list[i].nb_bits = -1;
+    if (pt_stream != stream_end) {
+        // Indice bit counts disagree with nb_bits_tot: do not emit a
+        // header claiming bits that were never serialized.
+        clear_encoder_indices(enc->st);
+        return EVS_ERROR;
     }
-    enc->st->nb_bits_tot = 0;
-    enc->st->next_ind = 0;
-    enc->st->last_ind = -1;
+
+    clear_encoder_indices(enc->st);
 
     // memcpy instead of a direct unsigned short* store: the caller's byte
     // buffer is not guaranteed to be 2-byte aligned.
@@ -305,7 +400,9 @@ int evs_enc_process(EVS_Encoder* enc,
 // ---------------------------------------------------------------------------
 EVS_Decoder* evs_dec_create(int sample_rate_hz, int bitrate_bps) {
     if (sample_rate_to_index(sample_rate_hz) < 0) return NULL;
-    if (bitrate_bps < 5900 || bitrate_bps > 128000) return NULL;
+    // Exact-rate whitelist (5900 = SC-VBR average; accepted as the
+    // pre-first-frame hint, emitted SC-VBR frames carry their own rate).
+    if (!is_supported_evs_bitrate(bitrate_bps)) return NULL;
 
     EVS_Decoder* dec = (EVS_Decoder*)calloc(1, sizeof(EVS_Decoder));
     if (!dec) return NULL;

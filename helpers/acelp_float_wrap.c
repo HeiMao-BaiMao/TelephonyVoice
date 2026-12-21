@@ -11,6 +11,17 @@
 #define E_ACELP_indexing   evs_fx_E_ACELP_indexing
 #define D_ACELP_indexing   evs_fx_D_ACELP_indexing
 
+/* Rename float symbols whose names collide with the FX versions in
+ * acelp_core_fx.c (different signatures; under /FORCE:MULTIPLE the
+ * linker would otherwise pick one arbitrarily).  The only in-TU
+ * references are inside enc_acelp.c itself (its
+ * E_ACELP_innovative_codebook definition and its internal
+ * E_ACELP_toeplitz_mul call), which these renames cover
+ * consistently, including the stub definition below.  FX callers
+ * keep resolving to the acelp_core_fx.c versions. */
+#define E_ACELP_toeplitz_mul          evs_fx_float_E_ACELP_toeplitz_mul
+#define E_ACELP_innovative_codebook   evs_fx_float_E_ACELP_innovative_codebook
+
 /* The 43-bit special cases are supplied by acelp_43bit_float.c (see below). */
 #define E_ACELP_code43bit  evs_fx_E_ACELP_code43bit
 #define D_ACELP_decode_43bit evs_fx_D_ACELP_decode_43bit

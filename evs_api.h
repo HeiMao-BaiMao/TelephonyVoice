@@ -92,9 +92,13 @@ typedef struct EVS_EncOptions {
     int  rf_fec_hi;
 
     // ---- Source-controlled VBR (SC-VBR, 5.90 kbps mode) ----
-    //   0 = SC-VBR disabled (default). When enabled, the reference CLI
-    //     forces total_brate to 7.20 kbps and may override DTX settings.
-    //     Keep conservative: enabled only if explicitly requested.
+    //   Normalized like the reference CLI (io_enc.c): requesting the
+    //   5900 bps bitrate auto-enables SC-VBR, and an explicit enable is
+    //   normalized the same way -- the encoder core runs at 7.20 kbps
+    //   (5900 is the average) and the bandwidth ceiling is capped to WB
+    //   unless NB was requested. SC-VBR requires DTX (dtx_enable != 0);
+    //   evs_enc_create_ex returns NULL otherwise, so the legacy
+    //   evs_enc_create(5900) with default options also returns NULL.
     int  sc_vbr_enable;
 } EVS_EncOptions;
 
@@ -113,8 +117,11 @@ static inline void evs_enc_options_init(EVS_EncOptions* opts) {
 // ---------------------------------------------------------------------------
 // Encoder lifecycle.
 // sample_rate_hz : 8000, 16000, 32000, 48000
-// bitrate_bps    : one of EVS_BR_*
-// max_bw         : bandwidth ceiling (encoder is allowed to drop below this)
+// bitrate_bps    : exactly one of EVS_BR_* (any other value returns NULL)
+// max_bw         : bandwidth ceiling (encoder is allowed to drop below
+//                  this); must be a valid EVS_Bandwidth value. NB mode
+//                  (NB ceiling or 8 kHz input) supports at most
+//                  24400 bps; higher requests return NULL.
 // opts           : optional encoder configuration; pass NULL to use the
 //                  legacy defaults (DTX/RF/SC-VBR all off, matching the
 //                  historical evs_enc_create behaviour).
@@ -131,7 +138,9 @@ void         evs_enc_destroy(EVS_Encoder* enc);
 // bitstream_max  : capacity of bitstream_out in bytes
 // bitstream_used : on return, number of bytes actually written
 //
-// Returns EVS_OK or EVS_ERROR.
+// Returns EVS_OK or EVS_ERROR. If bitstream_max is too small for the
+// encoded frame, the frame is discarded (EVS_ERROR) but the encoder
+// state is left clean and usable for the next frame.
 // ---------------------------------------------------------------------------
 int evs_enc_process(EVS_Encoder* enc,
                     const short* pcm_in, int n_samples,
@@ -154,8 +163,9 @@ int evs_enc_process(EVS_Encoder* enc,
 // rf_fec_indicator :0 = LO, non-zero = HI.
 //
 // Same bitrate/sample-rate guard as the constructor: if rf_on is
-// requested but the encoder is not at ACELP_13k20 or the input rate is
-// below16 kHz, rf_on is silently turned off and the encoder is reset
+// requested but the encoder is not at ACELP_13k20, the input rate is
+// below 16 kHz, or the bandwidth ceiling is NB, rf_on is silently
+// turned off and the encoder is reset
 // to the no-RF defaults (rf_fec_offset =0, rf_fec_indicator =1).
 // ---------------------------------------------------------------------------
 void evs_enc_set_rf(EVS_Encoder* enc, int rf_on, int rf_fec_offset, int rf_fec_indicator);
@@ -163,7 +173,8 @@ void evs_enc_set_rf(EVS_Encoder* enc, int rf_on, int rf_fec_offset, int rf_fec_i
 // ---------------------------------------------------------------------------
 // Decoder lifecycle.
 // sample_rate_hz : 8000, 16000, 32000, 48000 (output rate)
-// bitrate_bps    : bitrate that the encoder was configured with
+// bitrate_bps    : bitrate that the encoder was configured with;
+//                  exactly one of EVS_BR_* (other values return NULL)
 // ---------------------------------------------------------------------------
 EVS_Decoder* evs_dec_create(int sample_rate_hz, int bitrate_bps);
 void         evs_dec_destroy(EVS_Decoder* dec);

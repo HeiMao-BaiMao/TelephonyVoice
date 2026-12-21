@@ -51,12 +51,10 @@ namespace TelephonyDSP {
         // cached and picked up the next time OPUS_VOIP rebuilds its
         // codec. Defaults to FB (1105) which mirrors Opus's own default.
         void setOpusBandwidth(int bw);
-        // Opus target bitrate in bps (default 24000, range 6..510000).
-        // For OPUS_VOIP mode the active OpusCodec is updated in place via
-        // OpusCodec::setBitrate(); for other modes the value is cached in
-        // evsOpusBitrateBps and applied the next time OPUS_VOIP rebuilds
-        // its codec. OPUS_VOIP also re-creates the codec to make sure
-        // the bitstream buffer is sized for the new rate cleanly.
+        // Opus target bitrate in bps (default 24000, range 6000..510000).
+        // The value is cached and, if an OpusCodec is live, pushed in place
+        // via OpusCodec::setBitrate() (OPUS_SET_BITRATE). No codec rebuild
+        // is needed: the bitstream buffer is fixed worst-case scratch.
         void setOpusBitrate(int bps);
         // Toggle EVS Source-Controlled VBR (sc_vbr_enable). If the active
         // codec is an EVSCodec or EVSCodecJbm the change is pushed

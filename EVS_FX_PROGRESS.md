@@ -43,6 +43,18 @@
 スタブ実装側 (FD-CNG / LPD 状態機械 / TCX 系) と推定される。次の一手は
 デバッガ (cdb/WinDbg) か、デバッグ CRT・ASan 相当の検査ビルドでの特定。
 
+### 2026-12-21 追記 — メモリ安全化の一部を修正、クラッシュは未解決
+
+* `basic_utils_fx.c` の `BASOP_cfft` 非2冪フォールバックが `workBuffer` の終端から `double` を書き込んでいた
+  バッファ外書き込みを修正（バッファ内の interleaved Word32 スクラッチを使用）。`lag_wind` の範囲外読み取りも修正。
+* `evs_api_fx.c` の `evs_enc_process` を、最悪長の事前容量検査、全エラー経路でのインデックスクリア、
+  スロット合計・スタック書込み上限の検証付きに変更。
+* `helpers/acelp_float_wrap.c` の衝突シンボル `E_ACELP_toeplitz_mul` / `E_ACELP_innovative_codebook` を
+  `evs_fx_float_*` にリネームし、`/FORCE:MULTIPLE` のリンク順依存を除去。
+* 上記を反映した `x64-release-fx` で再実行: ステレオ0.4秒は終了コード0で完走するが、ステレオ0.6秒・
+  既存モノラル2.7秒・合成モノラル0.4秒は依然 `0xC0000409`。破壊箇所の直接特定（デバッガ/ASan相当）と
+  MODE2/TCX/FD-CNG 等のスタブ移植は残作業。
+
 ---
 
 ## 1. 現在の状態

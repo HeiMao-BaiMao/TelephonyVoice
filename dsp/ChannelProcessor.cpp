@@ -127,6 +127,13 @@ namespace TelephonyDSP {
     }
 
     void ChannelProcessor::setEvsScVbrEnabled(bool enable) {
+        // This is called for every parameter change through
+        // SignalProcessor::applyRouteToChannels().  Re-arming the same value
+        // must be a no-op: EVSCodec/EVSCodecJbm::setScVbrEnabled() rebuild
+        // the 3GPP encoder/decoder (reset()), which is far too expensive for
+        // the audio thread and would otherwise restart the codec state on
+        // every unrelated knob movement.
+        if (evsScVbrEnabled == enable) return;
         evsScVbrEnabled = enable;
         if (auto* evs = dynamic_cast<EVSCodec*>(codec.get())) {
             evs->setScVbrEnabled(enable);
@@ -208,32 +215,27 @@ namespace TelephonyDSP {
     }
 
     void ChannelProcessor::setOpusBitrate(int bps) {
-        // Cache first so mode changes that haven't rebuilt an OpusCodec
-        // yet (and therefore can't push the value into a live encoder)
-        // still pick the caller's preference up on the next recreateCodec()
-        // pass. Clamp here so the stashed value is always within Opus's
-        // legal OPUS_BITRATE_MIN..OPUS_BITRATE_MAX (6..510000) range.
-        const int clamped = bps < 6 ? 6 : (bps > 510000 ? 510000 : bps);
+        // Clamp to Opus's legal OPUS_BITRATE_MIN..OPUS_BITRATE_MAX range
+        // (6000..510000 bps).  The value is cached so a later mode switch /
+        // recreateCodec() constructs the next OpusCodec with the requested
+        // bitrate instead of the old hard-coded 24 kbps default.
+        const int clamped = std::clamp(bps, 6000, 510000);
+        if (clamped == evsOpusBitrateBps) {
+            // applyRouteToChannels() re-applies every cached value on each
+            // parameter update.  Nothing to do for an unchanged target, and
+            // in particular do NOT rebuild the codec (that reset the
+            // simulated transport on every unrelated parameter change).
+            return;
+        }
         evsOpusBitrateBps = clamped;
-        // If a live OpusCodec is attached, push the new bitrate through
-        // OpusCodec::setBitrate() so the change takes effect on the very
-        // next frame (and OPUS_SET_BITRATE is re-issued on the encoder).
+        // A live OpusCodec accepts the new target in place: setBitrate()
+        // pushes OPUS_SET_BITRATE immediately, and applyNetworkCtls()
+        // re-applies the cached value.  The bitstream buffer is a fixed
+        // 4000-byte worst-case budget, so no reallocation is required.
         if (codec) {
-            OpusCodec* oc = dynamic_cast<OpusCodec*>(codec.get());
-            if (oc) {
+            if (OpusCodec* oc = dynamic_cast<OpusCodec*>(codec.get())) {
                 oc->setBitrate(evsOpusBitrateBps);
             }
-        }
-        if (currentMode == EraMode::OPUS_VOIP) {
-            // The current OpusCodec's bitstream buffer is sized in the
-            // ctor against the original sample rate and an assumed upper
-            // bitrate; for a small (e.g. 6 kbps) target the existing
-            // buffer is still comfortably oversized. We rebuild anyway
-            // so a future rate change can't strand a too-small buffer
-            // and so the encoder state is consistent with the new
-            // target bitrate.
-            recreateCodec();
-            ringCodecIn.reset(); ringCodecOut.reset();
         }
     }
 
@@ -262,6 +264,9 @@ void ChannelProcessor::reset() {
         hpFilter1.reset(); hpFilter2.reset();
         lpFilter1.reset(); lpFilter2.reset();
         packetLossBurstFrames = 0;
+        // Re-seed the loss generator as well so reset() (host seek /
+        // transport restart) reproduces the same drop pattern on a re-render.
+        packetLossSeed = 0x12345678u;
         // Re-seed the artifact generator so a reset() (host seek / transport
         // restart) reproduces the same deterministic noise pattern.
         artifactSeed = 0xA5A5F00Du;
@@ -506,6 +511,17 @@ void ChannelProcessor::recreateCodec() {
                 codecFrameSIn.resize(32000 / 50);
                 codecFrameSOut.resize(32000 / 50);
                 simulatedPathPLC.reset(32000 / 50);
+#if TELEPHONY_EXPERIMENTAL_NETWORK
+                // EVS_LIKE has no codec object, but it still uses the
+                // SpeexDSPAux energy VAD to drive its simulated DTX/CNG
+                // path.  It must be (re)configured for this mode's rate
+                // and 20 ms frame size on every rebuild: previously it was
+                // only created alongside a codec, so a fresh EVS_LIKE run
+                // had no VAD at all and a switch from another codec left a
+                // stale sample-rate/frame-size state behind.
+                if (!speexAux) speexAux = std::make_unique<SpeexDSPAux>();
+                speexAux->configure(32000, 32000 / 50);
+#endif
                 return;
             case EraMode::EVS_NATIVE:
                 codec = std::make_unique<EVSCodec>(evsSampleRate, evsBitrateBps, evsMaxBandwidth,
@@ -517,16 +533,17 @@ void ChannelProcessor::recreateCodec() {
                 // in one ICodec. See the class header comment in
                 // TelephonyDSP.h for the full design.
                 codec = std::make_unique<EVSCodecJbm>(evsSampleRate, evsBitrateBps, evsMaxBandwidth,
-                                                     evsDtxSidInterval);
+                                                     evsDtxSidInterval, evsScVbrEnabled);
                 break;
 #endif
 #if TELEPHONY_EXPERIMENTAL_NETWORK
             case EraMode::OPUS_VOIP:
-                // 48 kHz, 24 kbps, complexity 6 (moderate). See OpusCodec.
-                // The 4th argument carries the caller's OPUS_BANDWIDTH_*
-                // cap (default 1105 = FB) so a live setOpusBandwidth()
-                // change is honored on the very next codec rebuild.
-                codec = std::make_unique<OpusCodec>(48000, 24000, 6, opusBandwidth);
+                // 48 kHz, caller-selected target bitrate (default 24 kbps),
+                // complexity 6.  evsOpusBitrateBps is kept in sync by
+                // setOpusBitrate(); the 4th argument carries the
+                // OPUS_BANDWIDTH_* cap so live bandwidth changes are honored
+                // on the next codec rebuild as well.
+                codec = std::make_unique<OpusCodec>(48000, evsOpusBitrateBps, 6, opusBandwidth);
                 break;
 #endif
             default: break;
@@ -596,14 +613,15 @@ void ChannelProcessor::recreateCodec() {
          }
 
          // ---- Stage 2: codec/EVS_LIKE processing ----
-         // The SpeexDSPAux energy VAD now drives DTX for OPUS_VOIP and
-         // EVS_LIKE: when it classifies the current frame as silence, the
-         // effective `packetLost` flag is forced true so the codec path
-         // emits comfort noise (Opus's own CNG via DTX, the simulated
-         // path PLC for EVS_LIKE) instead of transmitting the silent
-         // frame. EVS_NATIVE / EVS_JBM have their own 3GPP VAD and are
-         // intentionally left alone; AMR / G.711 / GSM are not in the
-         // experimental network scope and are not touched here either.
+         // The SpeexDSPAux energy VAD drives DTX for OPUS_VOIP and EVS_LIKE
+         // when the experimental network support is compiled in: a frame
+         // the VAD classifies as silence has its simulated packet dropped
+         // (Opus DTX/CNG/PLC, or the simulated path PLC/CNG for EVS_LIKE)
+         // instead of being transmitted.  The decision only applies when
+         // the VAD returns a real probability in [0,1]; -1.0f means
+         // "unknown" (VAD unavailable/disabled) and must never be treated
+         // as definite silence.  EVS_NATIVE / EVS_JBM have their own 3GPP
+         // VAD and are left alone; AMR / G.711 / GSM are outside scope.
          if (currentMode == EraMode::EVS_LIKE) {
              const int frameSize = 32000 / 50;
              while (ringCodecIn.getReadAvailable() >= (size_t)frameSize) {
@@ -612,12 +630,12 @@ void ChannelProcessor::recreateCodec() {
                      codecFrameSIn[i] = clampToInt16(codecFrameF[i] * 32767.0f);
                  }
 
-                 // Run SpeexDSPAux (denoise + cached energy-VAD) on the
-                 // freshly-quantized int16 frame so lastFrameIsSpeech()
+                 // Run SpeexDSPAux (private-copy denoise + cached energy VAD)
+                 // on the freshly-quantized int16 frame so the probability
                  // reflects *this* frame, not a previous one.
                  if (speexAux) speexAux->runPreprocess(codecFrameSIn.data());
-                 const bool energyVadSilence =
-                     speexAux && !speexAux->lastFrameIsSpeech();
+                 const float vadProb = speexAux ? speexAux->getSpeechProbability() : -1.0f;
+                 const bool energyVadSilence = (vadProb >= 0.0f && vadProb <= 0.5f);
 
                  if (shouldDropPacket() || energyVadSilence) {
                      simulatedPathPLC.conceal(codecFrameSOut.data(), frameSize);
@@ -645,7 +663,12 @@ void ChannelProcessor::recreateCodec() {
                  // reach this branch (they have their own dispatch).
                  if (currentMode == EraMode::OPUS_VOIP && speexAux) {
                      speexAux->runPreprocess(codecFrameSIn.data());
-                     if (!speexAux->lastFrameIsSpeech()) {
+                     const float vadProb = speexAux->getSpeechProbability();
+                     // Only a real probability <= 0.5 is speech-silence.
+                     // -1.0f means the VAD is unavailable/disabled (e.g.
+                     // Speex state creation failed); forcing loss then
+                     // would drop every frame and emit PLC forever.
+                     if (vadProb >= 0.0f && vadProb <= 0.5f) {
                          packetLost = true; // force Opus DTX/CNG
                      }
                  }

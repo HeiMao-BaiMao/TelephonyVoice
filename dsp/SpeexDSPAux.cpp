@@ -59,18 +59,13 @@ namespace TelephonyDSP {
  // Callers that want the legacy "unknown" behavior can opt out with
  // setEnergyVadEnabled(false).
  energyVadEnabled = true;
- // Auto-scale the energy-VAD threshold by sqrt(frameSize/160). Frame
- // RMS grows like sqrt(N) for white noise and like sqrt(N) for a sine
- // (since the mean of |sin| over a full period is2/pi, roughly
- // constant), so dividing by sqrt(N) keeps the threshold invariant
- // across frame sizes and avoids penalizing long frames.160 is the
- // reference size used by8 kHz /20 ms Opus-style frames.
- if (frameSize >0) {
- const float kRefFrame =160.0f;
- energyVadThreshold =500.0f * std::sqrt(static_cast<float>(frameSize) / kRefFrame);
- } else {
- energyVadThreshold =500.0f;
- }
+  // The energy VAD compares against RMS (sqrt(sumSq / frameSize)), which
+  // is already independent of the frame length.  The old code additionally
+  // multiplied the threshold by sqrt(frameSize/160), raising it to 1000 for
+  // 640-sample EVS_LIKE frames and 1225 for 960-sample Opus frames; quiet
+  // speech was misclassified as silence and forced into packet loss/PLC.
+  // Keep the threshold in the same RMS units for every frame size.
+  energyVadThreshold =500.0f;
  // Flush the cached probability so a caller that asks before any
  // frame is processed still gets "unknown"-style zeros rather than
  // stale data from a previous configure() cycle.

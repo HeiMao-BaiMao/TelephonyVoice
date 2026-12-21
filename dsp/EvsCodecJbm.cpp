@@ -3,6 +3,15 @@
 
 namespace TelephonyDSP {
 
+    // Normalize the requested SID interval to {0} U [3..100].  Used in the
+    // member-initializer list so the stored member itself is normalized (the
+    // old constructor-body assignment wrote to the shadowing parameter, so
+    // reset() later read the raw value and the encoder creation was rejected).
+    static int normalizeDtxSidInterval(int interval) {
+        return (interval == 0) ? 0
+             : ((interval >= 3 && interval <= 100) ? interval : 0);
+    }
+
     // ---------------------------------------------------------------------------
     // EVSCodecJbm (experimental, float EVS only, non-distribution only)
     //
@@ -19,7 +28,7 @@ namespace TelephonyDSP {
         : sampleRate(sampleRate)
         , bitrateBps(bitrateBps)
         , maxBw(maxBw)
-        , dtxSidInterval(dtxSidInterval)
+        , dtxSidInterval(normalizeDtxSidInterval(dtxSidInterval))
         , scVbrEnabled(scVbrEnabled)
         , enc(nullptr)
         , rx(nullptr)
@@ -32,11 +41,7 @@ namespace TelephonyDSP {
     {
         fallbackPLC.reset(getFrameSize());
 
-        // Normalize the requested SID interval to the set evs_enc_create_ex
-        // accepts (0 or 3..100). Any other value is clamped to 0 to keep
-        // the legacy behaviour and to avoid a configuration rejection.
-        dtxSidInterval = (dtxSidInterval == 0) ? 0
-                       : ((dtxSidInterval >= 3 && dtxSidInterval <= 100) ? dtxSidInterval : 0);
+        // dtxSidInterval was already normalized in the member-initializer list.
 
         // Reserve queue capacity so the FIFO never reallocates during
         // steady-state operation. Bounded by kMaxQueueSize.
@@ -208,27 +213,30 @@ namespace TelephonyDSP {
             return;
         }
 
-        // Walk oldest-first and feed every packet whose arrival time
-        // is now in the past. Errors from individual feeds are
-        // ignored: the JBM will conceal any slot that didn't make it
-        // in, which is exactly the behaviour we want for late / lost
-        // packets.
-        size_t i = 0;
-        for (; i < jbmQueue.size(); ++i) {
-            if (jbmQueue[i].recvMs > sysMs) {
-                break;
+        // Feed every packet whose arrival time is now in the past, in
+        // insertion order (ascending RTP timestamp/seq).  recvMs is
+        // rtpTsMs + a per-packet jitter offset, so it is NOT monotonic:
+        // a later packet can arrive earlier than an older one.  The old
+        // loop stopped at the first not-yet-due head entry, which made
+        // that early packet wait behind the late one (head-of-line
+        // blocking) and then be discarded as late by the JBM.  Compact
+        // the not-yet-due packets to the front instead of breaking.
+        size_t w = 0;
+        for (size_t i = 0; i < jbmQueue.size(); ++i) {
+            if (jbmQueue[i].recvMs <= sysMs) {
+                const JbmPacket& p = jbmQueue[i];
+                (void)evs_rx_jbm_feed_frame(rx,
+                                            p.au.empty() ? nullptr : p.au.data(),
+                                            p.auBits,
+                                            p.seq,
+                                            (unsigned long)p.rtpTsMs,
+                                            (unsigned int)p.recvMs);
+            } else {
+                if (w != i) jbmQueue[w] = std::move(jbmQueue[i]);
+                ++w;
             }
-            const JbmPacket& p = jbmQueue[i];
-            (void)evs_rx_jbm_feed_frame(rx,
-                                        p.au.empty() ? nullptr : p.au.data(),
-                                        p.auBits,
-                                        p.seq,
-                                        (unsigned long)p.rtpTsMs,
-                                        (unsigned int)p.recvMs);
         }
-        if (i > 0) {
-            jbmQueue.erase(jbmQueue.begin(), jbmQueue.begin() + (std::ptrdiff_t)i);
-        }
+        jbmQueue.resize(w);
     }
 
     void EVSCodecJbm::jbmTrim() {

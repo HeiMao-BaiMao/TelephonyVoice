@@ -39,11 +39,15 @@ namespace TelephonyDSP {
         // down and re-creating the encoder through reset().
         void setDtxSidInterval(int interval);
 
-        // Toggle EVS Source-Controlled VBR (sc_vbr_enable). The value is
-        // persisted on the instance and applied the next time reset() (or
-        // the ctor) builds the encoder, so callers do not need to time
-        // the call against the audio thread.
-        void setScVbrEnabled(bool enable) { scVbrEnabled = enable; reset(); }
+        // Toggle EVS Source-Controlled VBR (sc_vbr_enable). A genuine change
+        // rebuilds encoder/JBM through reset(); callers must do that from a
+        // non-audio thread.  Re-applying the current value is a no-op (see
+        // EVSCodec::setScVbrEnabled).
+        void setScVbrEnabled(bool enable) {
+            if (scVbrEnabled == enable) return;
+            scVbrEnabled = enable;
+            reset();
+        }
         bool getScVbrEnabled() const { return scVbrEnabled; }
 
     private:

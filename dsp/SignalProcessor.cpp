@@ -182,9 +182,9 @@ namespace TelephonyDSP {
 
     void SignalProcessor::setOpusBitrate(int bps) {
         // Clamp here so the cached value is always within Opus's
-        // OPUS_BITRATE_MIN..OPUS_BITRATE_MAX (6..510000) range, even
+        // OPUS_BITRATE_MIN..OPUS_BITRATE_MAX (6000..510000) range, even
         // if a future caller bypasses the per-leg clamping.
-        const int clamped = bps < 6 ? 6 : (bps > 510000 ? 510000 : bps);
+        const int clamped = std::clamp(bps, 6000, 510000);
         opusBitrate = clamped;
         for (auto& ch : inputLegs)  ch->setOpusBitrate(clamped);
         for (auto& ch : outputLegs) ch->setOpusBitrate(clamped);

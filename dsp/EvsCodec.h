@@ -16,11 +16,17 @@ namespace TelephonyDSP {
         int getFrameSize() const override { return sampleRate / 50; }
         void processFrame(const int16_t* in, int16_t* out, bool packetLost) override;
 
-        // Toggle EVS Source-Controlled VBR (sc_vbr_enable). The value is
-        // persisted on the instance and applied the next time reset() (or
-        // the ctor) builds the encoder, so callers do not need to time
-        // the call against the audio thread.
-        void setScVbrEnabled(bool enable) { scVbrEnabled = enable; reset(); }
+        // Toggle EVS Source-Controlled VBR (sc_vbr_enable). The encoder can
+        // only be configured at creation time, so a genuine change rebuilds
+        // it through reset(); callers must do that from a non-audio thread.
+        // Re-applying the current value is a no-op: SignalProcessor mirrors
+        // every cached knob on each parameter update, and an unconditional
+        // reset() there destroyed the 3GPP encoder/decoder on every move.
+        void setScVbrEnabled(bool enable) {
+            if (scVbrEnabled == enable) return;
+            scVbrEnabled = enable;
+            reset();
+        }
         bool getScVbrEnabled() const { return scVbrEnabled; }
 
         // Update the DTX SID update interval. 0 = variable (codec default,

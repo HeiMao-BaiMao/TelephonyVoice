@@ -5,6 +5,57 @@
 
 ---
 
+## 2026-12-21 — 通常ビルドの優先度修正（EVS Native / VST 端点 / Opus / VAD / CLI）と FX メモリ安全化
+
+* **EVS Native のビットレート/SC-VBR 初期化を修正** (`evs_api.c` / `evs_api.h`)。
+  `evs_enc_create_ex()` が常に `codec_mode = MODE1` にしていたため、9600 / 16400 / 24400 bps の
+  通常指定で参照エンコーダが即時 `0xC0000005` になっていた。参照 `io_enc.c` と同じく
+  9600/16400/24400/48000/96000/128000 bps（および RF 有効な 13.2k）は MODE2 で開始する。
+  5.90 kbps 指定は SC-VBR を自動有効化して 7.20 kbps コア・WB 上限へ正規化し、明示 SC-VBR も
+  同様に正規化する。SC-VBR は DTX 必須（DTX なしは NULL）、正確な 12 ビットレートのみ許可、
+  NB/8 kHz は 24.4 kbps 超を拒否。32 kHz/SWB の12ビットレート × SC-VBR 有無を実行確認し、
+  全件が完了（以前は 5900 通常がハング、24400/32000/48000/64000 + SC-VBR が `exit(-1)`）。
+  既定 13.2 kbps の出力は変更なし。`evs_enc_process()` は出力バッファ不足時にエンコード済み
+  インデックスを破棄してクリアするようになり、小バッファ拒否後も通常フレームを継続できる。
+* **VST 端点正規化の修正** (`TelephonyVoice.cpp`)。非JBM個人ビルドは6項目なのに乗数・除数が6で、
+  選択した 4G/5G/5G精密が別コーデックへずれていた。`kNumExposedEndpoints - 1` に統一し、
+  4G→Mobile4G、5G→Mobile5G、5G精密→Mobile5GNative に正しく対応する。
+* **Opus ビットレート指定を反映** (`dsp/ChannelProcessor.cpp` / `SignalProcessor.cpp`)。
+  再生成時に 24000 固定へ戻っていたのをキャッシュ値に変更し、同一値の再適用では再生成しない。
+  `--opus-bitrate` 6000/12000/24000/48000/128000 がすべて異なる出力になることを確認。
+* **音声スレッド上の不要な EVS 再生成を阻止** (`dsp/EvsCodec.h` / `EvsCodecJbm.h` / `ChannelProcessor.cpp`)。
+  SC-VBR setter と `ChannelProcessor::setEvsScVbrEnabled` に同一値ガードを追加。従来は
+  パラメータ変更ごとに 3GPP エンコーダ/デコーダを破棄・再生成していた。
+* **EVS_LIKE / Opus のエネルギー VAD と DTX を修正** (`dsp/SpeexDSPAux.*` / `ChannelProcessor.*`)。
+  EVS_LIKE でも再構築時に `SpeexDSPAux` を 32 kHz / 640 サンプルで構成し、未構成・VAD 無効の
+  `-1` unknown を無音扱いしない。RMS と比較する閾値から誤った `sqrt(frameSize/160)` 倍を除去。
+  `ChannelProcessor::reset()` は損失 LCG も再シードする。
+* **VST 状態復元の堅牢化** (`TelephonyVoice.cpp`)。NaN/非有限値、表外の EVS サンプルレート/
+  ビットレート、表外の Opus ビットレートを既定値または範囲へ正規化。`setupProcessing()` で
+  サンプルレートが変わった場合も bypass 遅延リングを再確保する。
+* **CLI の終了コードと WAV 検証を修正** (`TelephonyRunner.cpp`)。入力オープン失敗・ヘッダ異常・
+  出力作成失敗・モード不一致などで非ゼロ終了し、`--mode` が構成に存在しない場合もエラー。
+  16-bit PCM(format 1)・1〜8ch・8000〜192000 Hz を検証し、ドット付きディレクトリのファイル名、
+  数値の末尾ゴミ、単一ダッシュ未知フラグ、複数位置引数も修正。
+* **EVSCodecJbm** (`dsp/EvsCodecJbm.cpp` / `ChannelProcessor.cpp`): コンストラクタで SID 間隔が
+  シャドウした引数へ代入されメンバーが生値のままだった問題を修正。到着時刻が単調でない
+  ジッタキューで期限内パケットが後続に詰まる head-of-line blocking を修正。JBM 再生成時に
+  `evsScVbrEnabled` を渡す。
+* **固定小数点 EVS のメモリ安全化（実験的・既定 OFF）** (`basic_utils_fx.c` / `evs_api_fx.c` /
+  `helpers/acelp_float_wrap.c`): `BASOP_cfft` 非2冪フォールバックが `workBuffer` 終端から
+  `double` を書き込んでいた OOB を、バッファ内の Word32 interleaved スクラッチに変更。
+  `evs_enc_process` は最悪長を事前確認し、全エラー経路でインデックスをクリア、スロット合計と
+  スタック書込みを検証。float ラッパー側の衝突シンボル `E_ACELP_toeplitz_mul` /
+  `E_ACELP_innovative_codebook` を `evs_fx_float_*` にリネーム。`lag_wind` の OOB 読み取りも修正。
+  ただし ~32 フレーム以降の `0xC0000409` は未解決（ステレオ0.4秒 fixture は完走、0.6秒・
+  モノラル合成0.4秒は依然クラッシュ）。FD-CNG / MODE2 / TCX 等のスタブ移植とデバッガ調査は継続。
+* **テスト拡充** (`tests/TelephonyDspSmoke.cpp`): 固定小数点コア以外の既定構成で、EVS 全12レート×
+  SC-VBR 有無のエンコード/デコード、小バッファ復帰、未対応レート/DTXなしSC-VBRの拒否、
+  同一値再適用時の EVS/Opus 非再生成、Opus 24k/64k の出力差、エネルギーVADのフレーム長非依存と
+  fresh EVS_LIKE の VAD 構成を検証（90チェック、`dsp_smoke` 成功）。
+
+---
+
 ## 2026-10-06 (4) — SpeexDSP denoiser removed from the audio path; FX status corrected
 
 * **`dsp/SpeexDSPAux` no longer filters the audio path.**  `runPreprocess()` ran

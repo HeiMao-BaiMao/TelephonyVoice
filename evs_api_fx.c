@@ -303,12 +303,32 @@ void evs_enc_set_rf(EVS_Encoder* enc, int rf_on, int rf_fec_offset, int rf_fec_i
     }
 }
 
+/* Reset the encoder index list (mirrors the reference writer's
+ * post-write clearing).  Used on both success and error paths so a
+ * failed frame never leaves stale indices for the next frame. */
+static void evs_fx_clear_indice_list(Encoder_State_fx* st)
+{
+    int i;
+    for (i = 0; i < MAX_NUM_INDICES; ++i) {
+        st->ind_list_fx[i].nb_bits = -1;
+    }
+    st->nb_bits_tot_fx = 0;
+    st->next_ind_fx    = 0;
+    st->last_ind_fx    = -1;
+}
+
 int evs_enc_process(EVS_Encoder* enc,
                     const short* pcm_in, int n_samples,
                     unsigned char* bitstream_out, int bitstream_max,
                     int* bitstream_used) {
     if (!enc || !enc->st || !pcm_in || !bitstream_out || !bitstream_used) return EVS_ERROR;
     if (n_samples != (int)(enc->st->input_Fs_fx / 50)) return EVS_ERROR;
+    /* Require worst-case capacity up front: the exact frame size is
+     * only known after evs_enc_fx(), and failing after encoding would
+     * leave the index list populated for the next frame.  Rejecting
+     * here keeps the encoder state untouched (callers such as
+     * EVSCodec pass exactly evs_max_bitstream_bytes()). */
+    if (bitstream_max < evs_max_bitstream_bytes((int)enc->st->input_Fs_fx)) return EVS_ERROR;
 
     // Digital silence must not reach the fixed-point core: the basic-op
     // div_s() implementation in basic_op/basop32.c calls abort() when its
@@ -341,12 +361,49 @@ int evs_enc_process(EVS_Encoder* enc,
     // index-list reset, so no temporary file is needed.
     {
         const Word32 numBits = (Word32)enc->st->nb_bits_tot_fx;
-        const int need = (int)(2u + (unsigned)numBits) * (int)sizeof(unsigned short);
-        if (bitstream_max < need) return EVS_ERROR;
+        int need;
+        int actual_bits = 0;
+        int invalid = 0;
+        int i, k;
+
+        /* Validate every used slot before touching the stack stream
+         * buffer: each nb_bits must be a sane shift count and the
+         * serialised total must fit both MAX_BITS_PER_FRAME and the
+         * header total (numBits).  The header total may exceed the
+         * serialised total (push_indice_fx() double-counts repeated
+         * indices); the zero-filled tail then matches the reference
+         * write_indices_fx() padding byte for byte.  On any
+         * mismatch, clear the index list so no stale indices (or
+         * overflowed next_ind_fx) leak into the next frame. */
+        for (i = 0; i < MAX_NUM_INDICES; ++i) {
+            const Word16 nb_bits = enc->st->ind_list_fx[i].nb_bits;
+            if (nb_bits != -1) {
+                if (nb_bits < 1 || nb_bits > 31) {
+                    invalid = 1;
+                    break;
+                }
+                actual_bits += (int)nb_bits;
+            }
+        }
+        if (!invalid &&
+            (numBits > (Word32)MAX_BITS_PER_FRAME ||
+             actual_bits > MAX_BITS_PER_FRAME ||
+             (Word32)actual_bits > numBits)) {
+            invalid = 1;
+        }
+        if (invalid) {
+            evs_fx_clear_indice_list(enc->st);
+            return EVS_ERROR;
+        }
+
+        need = (int)(2u + (unsigned)numBits) * (int)sizeof(unsigned short);
+        if (bitstream_max < need) {
+            evs_fx_clear_indice_list(enc->st);
+            return EVS_ERROR;
+        }
 
         unsigned short stream[2 + MAX_BITS_PER_FRAME];
         unsigned short* pt_stream = stream;
-        int i, k;
 
         for (i = 0; i < 2 + MAX_BITS_PER_FRAME; ++i) {
             stream[i] = 0;
@@ -357,8 +414,8 @@ int evs_enc_process(EVS_Encoder* enc,
         for (i = 0; i < MAX_NUM_INDICES; ++i) {
             const Word16 nb_bits = enc->st->ind_list_fx[i].nb_bits;
             if (nb_bits != -1) {
-                // mask from MSB to LSB
-                Word32 mask = 1 << (nb_bits - 1);
+                // mask from MSB to LSB (nb_bits validated to 1..31 above)
+                Word32 mask = (Word32)(1u << (nb_bits - 1));
                 for (k = 0; k < nb_bits; ++k) {
                     *pt_stream++ = (enc->st->ind_list_fx[i].value & mask)
                                        ? (unsigned short)G192_BIN1
@@ -369,12 +426,7 @@ int evs_enc_process(EVS_Encoder* enc,
         }
 
         // Clearing of indices (mirrors the reference writer).
-        for (i = 0; i < MAX_NUM_INDICES; ++i) {
-            enc->st->ind_list_fx[i].nb_bits = -1;
-        }
-        enc->st->nb_bits_tot_fx = 0;
-        enc->st->next_ind_fx    = 0;
-        enc->st->last_ind_fx    = -1;
+        evs_fx_clear_indice_list(enc->st);
 
         // memcpy instead of a direct unsigned short* store: the caller's byte
         // buffer has no alignment guarantee.

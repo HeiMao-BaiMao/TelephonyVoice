@@ -14,12 +14,11 @@ namespace TelephonyDSP {
  // Enable / disable the local energy-based VAD. `threshold` is the
  // RMS (over int16 sample magnitudes) at which the VAD reports
  // probability ~0.5; values below that map to <0.5, above to >0.5.
- // Defaults to500.0f (~-36 dBFS RMS for a sine, a sensible floor
- // for voiced speech on a typical handset mic). `configure()` also
- // auto-scales the threshold by sqrt(frameSize/160) so longer
- // frames don't bias the decision downward. No-op when SpeexDSP is
- // not compiled in (the no-experimental stub keeps the flag but
- // ignores it).
+ // Defaults to500.0f RMS (on the int16 PCM scale, a sensible floor
+ // for voiced speech on a typical handset mic). The comparison is
+ // against frame RMS, so the threshold is independent of frame length;
+ // `configure()` keeps this value. No-op when SpeexDSP is not compiled
+ // in (the no-experimental stub keeps the flag but ignores it).
  void setEnergyVadEnabled(bool enable, float threshold =500.0f);
  // Returns the cached energy-VAD probability in [0,1] for the last
  // frame processed by runPreprocess(). Returns -1.0f ("unknown")
@@ -33,7 +32,9 @@ namespace TelephonyDSP {
  // when SpeexDSP is not compiled in, when the helper is not
  // configured, or when the energy VAD is disabled.
  bool lastFrameIsSpeech() const;
- void runPreprocess(int16_t* frame); // in-place, no-op when disabled
+ // Runs the denoiser on a private copy that feeds only the VAD; the
+ // caller's audio frame is never modified. No-op when unavailable.
+ void runPreprocess(int16_t* frame);
  private:
  void* state; // SpeexPreprocessState* kept void* to avoid speex headers here
  int sampleRate;

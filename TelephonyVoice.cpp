@@ -3,6 +3,7 @@
 #include "pluginterfaces/vst/ivstparameterchanges.h"
 #include "base/source/fstreamer.h"
 #include <algorithm>
+#include <cmath>
 
 // Define string macro for VST3 (UTF-16)
 #ifndef STR16
@@ -20,10 +21,23 @@ namespace Steinberg {
 namespace Vst {
 
 #ifdef TELEPHONY_DISTRIBUTION_BUILD
-constexpr int32 kMaxExposedEndpoint = 2;
+// The endpoint lists in initialize() are exposed as VST StringListParameters.
+// Their normalized values are index/(count-1), so the decode multiplier and
+// the clamps below MUST use (number of exposed endpoints - 1).  The default
+// personal build exposes six endpoints (FixedLine, 2G, 3G, 4G, 5G and
+// 5G native), i.e. max index 5 -- not 6.  Using 6 there made round(value*6)
+// map UI selections 3/4/5 to the wrong codecs (4G -> 5G, 5G -> 5G native,
+// 5G native -> FixedLine).
+#if TELEPHONY_USE_EVS_JBM
+constexpr int32 kNumExposedEndpoints = 7;
+#else
+constexpr int32 kNumExposedEndpoints = 6;
+#endif
+constexpr int32 kMaxExposedEndpoint = kNumExposedEndpoints - 1;
 constexpr int32 kDefaultOutputEndpoint = 2;
 #else
-constexpr int32 kMaxExposedEndpoint = 6;
+constexpr int32 kNumExposedEndpoints = 3;
+constexpr int32 kMaxExposedEndpoint = kNumExposedEndpoints - 1;
 constexpr int32 kDefaultOutputEndpoint = 5;
 #endif
 constexpr int32 kMaxDegradationSegment = 3;
@@ -108,6 +122,24 @@ static double normalizedFromTable(int32 value, const int32* table, int32 count, 
         if (table[i] == value) { idx = i; break; }
     }
     return (double)idx / (double)(count - 1);
+}
+
+// State streams come from host project files / preset data and must be
+// treated as untrusted input.  Non-finite floats would otherwise propagate
+// through std::clamp unchanged (NaN comparisons are false) and poison the
+// audio path (e.g. NaN gain -> pow(10, NaN/20)); arbitrary sample rates or
+// bitrates could also drive huge allocations in the EVS wrapper.
+static float finiteOr(float value, float fallback)
+{
+    return std::isfinite(value) ? value : fallback;
+}
+
+static bool tableContains(int32 value, const int32* table, int32 count)
+{
+    for (int32 i = 0; i < count; ++i) {
+        if (table[i] == value) return true;
+    }
+    return false;
 }
 
 TelephonyDSP::RouteEndpoint endpointFromParameter(int32 endpoint)
@@ -213,6 +245,15 @@ tresult PLUGIN_API TelephonyVoiceProcessor::setupProcessing(ProcessSetup& newSet
 {
     dsp.setSampleRate(newSetup.sampleRate);
     dsp.setSimulateLatency(true); // VST uses latency
+    // A host may call setupProcessing() again (new sample rate) without a
+    // deactivate/activate cycle.  Keep the bypass delay line in lockstep with
+    // the latency getLatencySamples() reports for the new rate.
+    const int newDelayLen = (int)dsp.getLatencySamples();
+    if (newDelayLen != bypassDelayLen || bypassDelayBuf.size() != 2) {
+        bypassDelayLen = newDelayLen;
+        bypassDelayPos = 0;
+        bypassDelayBuf.assign(2, std::vector<float>((size_t)std::max(bypassDelayLen, 1), 0.0f));
+    }
     return AudioEffect::setupProcessing(newSetup);
 }
 
@@ -246,7 +287,8 @@ tresult PLUGIN_API TelephonyVoiceProcessor::process(ProcessData& data)
                 ParamValue value;
                 int32 sampleOffset;
                 int32 numPoints = queue->getPointCount();
-                if (queue->getPoint(numPoints - 1, sampleOffset, value) == kResultOk) {
+                if (numPoints > 0 && queue->getPoint(numPoints - 1, sampleOffset, value) == kResultOk) {
+                    if (!std::isfinite((double)value)) continue;
                     ParamID pid = queue->getParameterId();
                     switch (pid) {
                         case kParamEraMode:
@@ -387,7 +429,7 @@ void TelephonyVoiceProcessor::updateDSPParameters()
     currentG711Law = std::clamp(currentG711Law, 0, 1);
     currentEvsDtxSidInterval = std::clamp(currentEvsDtxSidInterval, 0, 100);
     currentEvsScVbr = std::clamp(currentEvsScVbr, 0, 1);
-    currentOpusBitrate = std::clamp(currentOpusBitrate, 6, 510000);
+    currentOpusBitrate = std::clamp(currentOpusBitrate, 6000, 510000);
     dsp.setRoute(endpointFromParameter(currentEraMode),
                  endpointFromParameter(currentOutputEndpoint),
                  degradationSegmentFromParameter(currentDegradationSegment));
@@ -433,8 +475,20 @@ tresult PLUGIN_API TelephonyVoiceProcessor::setState(IBStream* state)
     if (!streamer.readInt32(currentOpusBitrate)) currentOpusBitrate = kOpusBitrateValues[kDefaultOpusBitrateIndex];
     currentOutputEndpoint = std::clamp(currentOutputEndpoint, 0, kMaxExposedEndpoint);
     currentDegradationSegment = std::clamp(currentDegradationSegment, 0, kMaxDegradationSegment);
-    currentPacketLossRate = std::clamp(currentPacketLossRate, 0.0f, 0.95f);
-    currentNetworkDegradation = std::clamp(currentNetworkDegradation, 0.0f, 1.0f);
+    currentDryWet = std::clamp(finiteOr(currentDryWet, 0.5f), 0.0f, 1.0f);
+    currentOutGain = std::clamp(finiteOr(currentOutGain, 0.0f), -60.0f, 24.0f);
+    currentArtifactAmount = std::clamp(finiteOr(currentArtifactAmount, 0.0f), 0.0f, 1.0f);
+    currentPacketLossRate = std::clamp(finiteOr(currentPacketLossRate, 0.0f), 0.0f, 0.95f);
+    currentNetworkDegradation = std::clamp(finiteOr(currentNetworkDegradation, 0.0f), 0.0f, 1.0f);
+    // EVS sample rate / bitrate come from fixed tables in the UI.  A state
+    // stream with any other value falls back to the defaults instead of
+    // reaching the 3GPP wrapper with an arbitrary configuration.
+    if (!tableContains(currentEvsSampleRate, kEvsSampleRateValues, kNumEvsSampleRates)) {
+        currentEvsSampleRate = kDefaultEvsSampleRate;
+    }
+    if (!tableContains(currentEvsBitrate, kEvsBitrateValues, kNumEvsBitrates)) {
+        currentEvsBitrate = kDefaultEvsBitrate;
+    }
     currentEvsMaxBw = std::clamp(currentEvsMaxBw, (int32)EVS_NB, (int32)EVS_FB);
     currentOpusBandwidth = std::clamp(currentOpusBandwidth, 1101, 1105);
     currentAmrNbMode = std::clamp(currentAmrNbMode, 0, kNumAmrNbModes - 1);
@@ -442,7 +496,9 @@ tresult PLUGIN_API TelephonyVoiceProcessor::setState(IBStream* state)
     currentAmrWbMode = std::clamp(currentAmrWbMode, 0, kNumAmrWbModes - 1);
     currentG711Law = std::clamp(currentG711Law, 0, 1);
     currentEvsScVbr = std::clamp(currentEvsScVbr, 0, 1);
-    currentOpusBitrate = std::clamp(currentOpusBitrate, 6, 510000);
+    if (!tableContains(currentOpusBitrate, kOpusBitrateValues, kNumOpusBitrates)) {
+        currentOpusBitrate = kOpusBitrateValues[kDefaultOpusBitrateIndex];
+    }
     updateDSPParameters();
     return kResultOk;
 }
@@ -661,14 +717,14 @@ tresult PLUGIN_API TelephonyVoiceController::setComponentState(IBStream* state)
         (double)std::clamp(outputEndpoint, 0, kMaxExposedEndpoint) / (double)kMaxExposedEndpoint);
     setParamNormalized(kParamDegradationSegment,
         (double)std::clamp(degradationSegment, 0, kMaxDegradationSegment) / (double)kMaxDegradationSegment);
-    setParamNormalized(kParamDryWet, std::clamp(dry, 0.0f, 1.0f));
-    setParamNormalized(kParamOutputGain, std::clamp((gain + 60.0) / 84.0, 0.0, 1.0));
+    setParamNormalized(kParamDryWet, std::clamp(finiteOr(dry, 0.5f), 0.0f, 1.0f));
+    setParamNormalized(kParamOutputGain, std::clamp((finiteOr(gain, 0.0f) + 60.0) / 84.0, 0.0, 1.0));
     setParamNormalized(kParamArtifactsEnabled, art ? 1.0 : 0.0);
-    setParamNormalized(kParamArtifactAmount, std::clamp(amt, 0.0f, 1.0f));
+    setParamNormalized(kParamArtifactAmount, std::clamp(finiteOr(amt, 0.0f), 0.0f, 1.0f));
     // The processor stores the plain rate (0..0.30); the parameter is
     // normalized over that same 30 % span.
-    setParamNormalized(kParamPacketLossRate, std::clamp(packetLossRate / 0.30, 0.0, 1.0));
-    setParamNormalized(kParamNetworkDegradation, std::clamp(networkDegradation, 0.0f, 1.0f));
+    setParamNormalized(kParamPacketLossRate, std::clamp(finiteOr(packetLossRate, 0.0f) / 0.30, 0.0, 1.0));
+    setParamNormalized(kParamNetworkDegradation, std::clamp(finiteOr(networkDegradation, 0.0f), 0.0f, 1.0f));
     setParamNormalized(kParamMasterBypass, byp ? 1.0 : 0.0);
     setParamNormalized(kParamEvsSampleRate,
         normalizedFromTable(evsSampleRate, kEvsSampleRateValues, kNumEvsSampleRates, kDefaultEvsSampleRateIndex));

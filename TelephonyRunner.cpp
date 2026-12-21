@@ -3,18 +3,25 @@
 #include <vector>
 #include <string>
 #include <algorithm>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <cmath>
+#include <limits>
 
 #include "dsp/SignalProcessor.h"
 #include "wavreader.h"
 #include "wavwriter.h"
 
 std::string getOutputFilename(const std::string& input, const std::string& suffix) {
+    // Only a dot inside the basename (after the last path separator) counts
+    // as an extension separator; dots in parent directories must be ignored.
+    const size_t sep = input.find_last_of("/\\");
+    const size_t baseStart = (sep == std::string::npos) ? 0 : sep + 1;
     size_t dot = input.find_last_of(".");
-    if (dot == std::string::npos) return input + "." + suffix + ".wav";
+    if (dot == std::string::npos || dot < baseStart || dot == baseStart)
+        return input + "." + suffix + ".wav";
     return input.substr(0, dot) + "." + suffix + input.substr(dot);
 }
 
@@ -37,7 +44,7 @@ const char* getModeSuffix(TelephonyDSP::EraMode mode) {
     }
 }
 
-void processFile(const std::string& inputFile, TelephonyDSP::EraMode mode,
+bool processFile(const std::string& inputFile, TelephonyDSP::EraMode mode,
                  int evsSr, int evsBr, EVS_Bandwidth evsBw, int amrNbMode,
                  int amrWbMode, int dtxSidInterval, int g711Law, bool evsScVbr,
                  int opusBw, int opusBr) {
@@ -47,7 +54,7 @@ void processFile(const std::string& inputFile, TelephonyDSP::EraMode mode,
     void* wavIn = wav_read_open(inputFile.c_str());
     if (!wavIn) {
         std::cerr << "Error opening input file: " << inputFile << std::endl;
-        return;
+        return false;
     }
 
     int format, channels, sampleRate, bitsPerSample;
@@ -55,20 +62,41 @@ void processFile(const std::string& inputFile, TelephonyDSP::EraMode mode,
     if (!wav_get_header(wavIn, &format, &channels, &sampleRate, &bitsPerSample, &dataLength)) {
         std::cerr << "Error reading WAV header" << std::endl;
         wav_read_close(wavIn);
-        return;
+        return false;
     }
 
+    // Validate the WAV before creating any output. Only uncompressed PCM
+    // (format 1) 16-bit audio is supported; WAVE_FORMAT_EXTENSIBLE (0xFFFE)
+    // is not decoded by wavreader, so it is rejected here too.
+    if (format != 1) {
+        std::cerr << "Error: unsupported WAV format " << format
+                  << " (only uncompressed PCM, format 1, is supported)" << std::endl;
+        wav_read_close(wavIn);
+        return false;
+    }
     if (bitsPerSample != 16) {
         std::cerr << "Only 16-bit PCM supported. Input is " << bitsPerSample << "-bit." << std::endl;
         wav_read_close(wavIn);
-        return;
+        return false;
+    }
+    if (channels < 1 || channels > 8) {
+        std::cerr << "Error: unsupported channel count " << channels
+                  << " (supported: 1..8)" << std::endl;
+        wav_read_close(wavIn);
+        return false;
+    }
+    if (sampleRate < 8000 || sampleRate > 192000) {
+        std::cerr << "Error: unsupported sample rate " << sampleRate
+                  << " (supported: 8000..192000 Hz)" << std::endl;
+        wav_read_close(wavIn);
+        return false;
     }
 
     void* wavOut = wav_write_open(outputFile.c_str(), sampleRate, 16, channels);
     if (!wavOut) {
         std::cerr << "Error opening output file: " << outputFile << std::endl;
         wav_read_close(wavIn);
-        return;
+        return false;
     }
 
     TelephonyDSP::SignalProcessor dsp;
@@ -110,7 +138,7 @@ void processFile(const std::string& inputFile, TelephonyDSP::EraMode mode,
     // the processor is in OPUS_VOIP mode. Safe for non-Opus modes
     // because the value is just stashed.
     dsp.setOpusBandwidth(opusBw);
-    // Same for the Opus target bitrate (6..510000 bps): cached in
+    // Same for the Opus target bitrate (6000..510000 bps): cached in
     // every ChannelProcessor and applied the next time the user
     // picks OPUS_VOIP. No-op for non-Opus modes.
     dsp.setOpusBitrate(opusBr);
@@ -133,9 +161,18 @@ void processFile(const std::string& inputFile, TelephonyDSP::EraMode mode,
     }
 
     // 1. Process regular blocks
+    const int frameBytes = channels * (int)sizeof(int16_t);
+    unsigned long long totalBytesRead = 0;
     while (true) {
         int bytesRead = wav_read_data(wavIn, (unsigned char*)inRaw.data(), BLOCK_SIZE * channels * sizeof(int16_t));
         if (bytesRead <= 0) break;
+        totalBytesRead += (unsigned long long)bytesRead;
+        if (bytesRead % frameBytes != 0) {
+            std::cerr << "Error: truncated/partial sample frame in " << inputFile << std::endl;
+            wav_read_close(wavIn);
+            wav_write_close(wavOut);
+            return false;
+        }
         int samplesRead = bytesRead / (channels * sizeof(int16_t));
 
         // Deinterleave
@@ -154,6 +191,18 @@ void processFile(const std::string& inputFile, TelephonyDSP::EraMode mode,
             }
         }
         wav_write_data(wavOut, (unsigned char*)outRaw.data(), samplesRead * channels * sizeof(int16_t));
+    }
+
+    // A short read against the header-declared data length means the file
+    // is truncated; report failure instead of silently emitting a partial
+    // render. (wav_write_data/wav_write_close return no status, so output
+    // write errors cannot be detected through the wavwriter API.)
+    if (totalBytesRead < (unsigned long long)dataLength) {
+        std::cerr << "Error: truncated input " << inputFile << ": read " << totalBytesRead
+                  << " of " << dataLength << " data bytes" << std::endl;
+        wav_read_close(wavIn);
+        wav_write_close(wavOut);
+        return false;
     }
 
     // 2. Flush internal buffers (Smart Flush)
@@ -207,6 +256,7 @@ void processFile(const std::string& inputFile, TelephonyDSP::EraMode mode,
 
     wav_read_close(wavIn);
     wav_write_close(wavOut);
+    return true;
 }
 
 static bool isValidSampleRate(int sr) {
@@ -222,6 +272,32 @@ static bool isValidBitrate(int br) {
         default:
             return false;
     }
+}
+
+// Strict whole-string integer parsing: rejects empty input, trailing junk
+// (e.g. "32000x"), and overflow (errno == ERANGE). Unlike std::atoi, a
+// partially consumed token is an error rather than a silent prefix parse.
+static bool parseLongStrict(const char* text, long& out) {
+    if (!text || !*text) return false;
+    errno = 0;
+    char* end = nullptr;
+    const long value = std::strtol(text, &end, 10);
+    if (errno == ERANGE || end == text || !end || *end != '\0') return false;
+    if (value < (long)std::numeric_limits<int>::min()
+        || value > (long)std::numeric_limits<int>::max()) return false;
+    out = value;
+    return true;
+}
+
+static bool parseIntInRange(const char* flag, const char* text, long lo, long hi, int& out) {
+    long value = 0;
+    if (!parseLongStrict(text, value) || value < lo || value > hi) {
+        std::cerr << "Error: invalid " << flag << " value: '" << (text ? text : "")
+                  << "' (allowed: " << lo << ".." << hi << ")\n";
+        return false;
+    }
+    out = (int)value;
+    return true;
 }
 
 static bool parseBandwidth(const char* s, EVS_Bandwidth& out) {
@@ -299,7 +375,8 @@ static void printUsage(const char* prog) {
         << "  --evs-sc-vbr                        Enable EVS Source-Controlled VBR (default off).\n"
         << "                                      Only affects evs_native and evs_jbm.\n"
         << "  --mode g711|gsm|3g|volte|evs_like|evs_native|evs_jbm|opus_voip\n"
-        << "                                      Process only this single mode (default: all)\n"
+        << "                                      Process only this single mode (default: all available modes).\n"
+        << "                                      A mode unavailable in this build is an error.\n"
         << "  --g711-law ulaw|alaw                G.711 companding law for the g711 mode\n"
         << "                                      (default: ulaw). Only affects the g711 path.\n"
         << "  --amr-nb-mode N                     AMR-NB bitrate mode 0..7 (default 7 = 12.2 kbps).\n"
@@ -309,18 +386,21 @@ static void printUsage(const char* prog) {
         << "  --opus-bw NB|MB|WB|SWB|FB           Opus max bandwidth cap (default FB)\n"
         << "                                      (NB=4kHz, MB=6kHz, WB=8kHz, SWB=12kHz, FB=20kHz).\n"
         << "                                      Only affects the opus_voip path.\n"
-        << "  --opus-bitrate BPS                  Opus target bitrate in bps (6..510000,\n"
+        << "  --opus-bitrate BPS                  Opus target bitrate in bps (6000..510000,\n"
         << "                                      default 24000). Only affects opus_voip.\n"
         << "  --help                              Show this help and exit\n"
         << "\n"
+        << "Input must be 16-bit PCM WAV (format 1), 1..8 channels, 8000..192000 Hz.\n"
+        << "Exit status is non-zero if any requested mode fails.\n"
         << "If no --mode is given, all available modes are processed in order.\n"
         << "EVS config flags only affect evs_native and evs_jbm modes.\n";
 }
 
 int main(int argc, char* argv[]) {
     if (argc < 2) {
+        std::cerr << "Error: missing <input.wav>\n";
         printUsage(argv[0]);
-        return 0;
+        return 1;
     }
 
     // Defaults preserve previous behavior (SWB 32 kHz, 13.2 kbps).
@@ -340,8 +420,10 @@ int main(int argc, char* argv[]) {
     bool modeFilterSet = false;
     TelephonyDSP::EraMode modeFilter = TelephonyDSP::EraMode::PSTN_G711;
     std::string inputFile;
+    bool inputSet = false;
 
-    // Simple positional + flag parser. First non-flag argument is the input file.
+    // Simple positional + flag parser. The first non-flag argument is the
+    // input file; a second positional argument is an error.
     for (int i = 1; i < argc; ++i) {
         const char* a = argv[i];
 
@@ -355,7 +437,14 @@ int main(int argc, char* argv[]) {
                 printUsage(argv[0]);
                 return 1;
             }
-            evsSr = std::atoi(argv[++i]);
+            const char* srArg = argv[++i];
+            long srValue = 0;
+            if (!parseLongStrict(srArg, srValue)) {
+                std::cerr << "Error: invalid --evs-sr value: '" << srArg
+                          << "' (allowed: 8000, 16000, 32000, 48000)\n";
+                return 1;
+            }
+            evsSr = (int)srValue;
             if (!isValidSampleRate(evsSr)) {
                 std::cerr << "Error: invalid --evs-sr value: " << evsSr
                           << " (allowed: 8000, 16000, 32000, 48000)\n";
@@ -368,7 +457,13 @@ int main(int argc, char* argv[]) {
                 printUsage(argv[0]);
                 return 1;
             }
-            evsBr = std::atoi(argv[++i]);
+            const char* brArg = argv[++i];
+            long brValue = 0;
+            if (!parseLongStrict(brArg, brValue)) {
+                std::cerr << "Error: invalid --evs-br value: '" << brArg << "'\n";
+                return 1;
+            }
+            evsBr = (int)brValue;
             if (!isValidBitrate(evsBr)) {
                 std::cerr << "Error: invalid --evs-br value: " << evsBr << "\n";
                 return 1;
@@ -391,7 +486,14 @@ int main(int argc, char* argv[]) {
                 printUsage(argv[0]);
                 return 1;
             }
-            dtxSidInterval = std::atoi(argv[++i]);
+            const char* dtxArg = argv[++i];
+            long dtxValue = 0;
+            if (!parseLongStrict(dtxArg, dtxValue)) {
+                std::cerr << "Error: invalid --evs-dtx-sid-interval value: '" << dtxArg
+                          << "' (allowed: 0 or 3..100; 1..2 is rejected)\n";
+                return 1;
+            }
+            dtxSidInterval = (int)dtxValue;
             // 0 = variable SID; 3..100 = fixed frames. The codec
             // implementation also accepts 1..2 but normalizes them to
             // 0 (no DTX) -- reject them here so the CLI is explicit
@@ -443,10 +545,7 @@ int main(int argc, char* argv[]) {
                 printUsage(argv[0]);
                 return 1;
             }
-            amrNbMode = std::atoi(argv[++i]);
-            if (amrNbMode < 0 || amrNbMode > 7) {
-                std::cerr << "Error: invalid --amr-nb-mode value: " << amrNbMode
-                          << " (allowed: 0..7)\n";
+            if (!parseIntInRange("--amr-nb-mode", argv[++i], 0, 7, amrNbMode)) {
                 return 1;
             }
         }
@@ -456,10 +555,7 @@ int main(int argc, char* argv[]) {
                 printUsage(argv[0]);
                 return 1;
             }
-            amrWbMode = std::atoi(argv[++i]);
-            if (amrWbMode < 0 || amrWbMode > 8) {
-                std::cerr << "Error: invalid --amr-wb-mode value: " << amrWbMode
-                          << " (allowed: 0..8)\n";
+            if (!parseIntInRange("--amr-wb-mode", argv[++i], 0, 8, amrWbMode)) {
                 return 1;
             }
         }
@@ -480,25 +576,29 @@ int main(int argc, char* argv[]) {
                 printUsage(argv[0]);
                 return 1;
             }
-            opusBr = std::atoi(argv[++i]);
-            if (opusBr < 6 || opusBr > 510000) {
-                std::cerr << "Error: invalid --opus-bitrate value: " << opusBr
-                          << " (allowed: 6..510000)\n";
+            if (!parseIntInRange("--opus-bitrate", argv[++i], 6000, 510000, opusBr)) {
                 return 1;
             }
         }
-        else if (a[0] == '-' && a[1] == '-') {
+        else if (a[0] == '-' && a[1] != '\0') {
             std::cerr << "Error: unknown flag: " << a << "\n";
             printUsage(argv[0]);
             return 1;
         }
         else {
-            // Positional argument: the input WAV file. Last one wins.
+            // Positional argument: the one and only input WAV file.
+            if (inputSet) {
+                std::cerr << "Error: unexpected extra argument: " << a
+                          << " (only one <input.wav> is accepted)\n";
+                printUsage(argv[0]);
+                return 1;
+            }
             inputFile = a;
+            inputSet = true;
         }
     }
 
-    if (inputFile.empty()) {
+    if (!inputSet || inputFile.empty()) {
         std::cerr << "Error: missing <input.wav>\n";
         printUsage(argv[0]);
         return 1;
@@ -531,10 +631,20 @@ int main(int argc, char* argv[]) {
 #endif
     };
 
+    bool anyFailure = false;
+    bool matchedAnyMode = false;
     for (auto mode : modes) {
         if (modeFilterSet && mode != modeFilter) continue;
-        processFile(inputFile, mode, evsSr, evsBr, evsBw, amrNbMode, amrWbMode,
-                    dtxSidInterval, g711Law, evsScVbr, opusBw, opusBr);
+        matchedAnyMode = true;
+        if (!processFile(inputFile, mode, evsSr, evsBr, evsBw, amrNbMode, amrWbMode,
+                         dtxSidInterval, g711Law, evsScVbr, opusBw, opusBr)) {
+            anyFailure = true;
+        }
     }
-    return 0;
+    if (modeFilterSet && !matchedAnyMode) {
+        std::cerr << "Error: --mode " << getModeSuffix(modeFilter)
+                  << " is not available in this build (no mode was processed)\n";
+        return 1;
+    }
+    return anyFailure ? 1 : 0;
 }
