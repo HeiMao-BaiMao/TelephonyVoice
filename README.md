@@ -115,6 +115,63 @@ GitHub Actions (`.github/workflows/ci.yml`) が push / PR ごとに
 `x64-release` / `x64-release-dist` / `x64-release-jbm` の 3 構成を
 ビルド+テストします。
 
+## 署名付き Windows リリース (GitHub Actions)
+
+[`Signed Windows Release`](.github/workflows/signed-release.yml) は、配布用の
+`x64-release-dist` をビルドして ctest を通し、`TelephonyRunner.exe` と
+`VST3/TelephonyVoice.vst3` (Windows DLL) を Certum SimplySign のクラウド Code Signing
+証明書で Authenticode 署名 (SHA-256 + RFC3161 タイムスタンプ) して Artifact に保存します。
+署名には [`Rumia-Channel/windows-certum-signin`](https://github.com/Rumia-Channel/windows-certum-signin)
+を commit SHA 固定で使用します。既存の [CI](.github/workflows/ci.yml) は 3 構成の
+ビルド・テストのみで、署名は行いません。
+
+### トリガー
+
+* `v*` 形式のタグを push したとき (例: `v1.0.0`)
+* GitHub Actions の「Signed Windows Release」→ Run workflow (`workflow_dispatch`)
+
+Certum の月間署名回数制限を消費するため、PR や通常のブランチ push では起動しません。
+
+### GitHub Environment / Secrets / Variables
+
+リポジトリの **Settings → Environments** に `CodeSigning` を作成し、次を登録します。
+
+| 種類 | 名前 | 値 |
+| --- | --- | --- |
+| Environment secret | `CERTUM_USERNAME` | SimplySign のログインユーザー ID |
+| Environment secret | `CERTUM_OTP_URI` | SimplySign の TOTP seed を含む完全な `otpauth://...` URI (長期的な認証秘密情報) |
+| Environment variable | `CERTUM_KEY_ID` | 署名に使う Certum Code Signing 証明書の SHA-1 thumbprint (秘密情報ではない) |
+
+`CERTUM_KEY_ID` は署名 Action が必須としています。GitHub CLI で登録する例:
+
+```pwsh
+gh secret set CERTUM_USERNAME --env CodeSigning
+gh secret set CERTUM_OTP_URI --env CodeSigning
+gh variable set CERTUM_KEY_ID --env CodeSigning
+# 署名付き成果物を作る (または v* タグを push する)
+gh workflow run signed-release.yml
+```
+
+証明書の thumbprint は SimplySign Desktop にログインした Windows PC で確認できます:
+
+```pwsh
+Get-ChildItem Cert:\CurrentUser\My |
+  Where-Object { $_.EnhancedKeyUsageList.ObjectId.Value -contains '1.3.6.1.5.5.7.3.3' } |
+  Select-Object Subject, Thumbprint, NotAfter, HasPrivateKey
+```
+
+### 成果物
+
+Artifact `TelephonyVoice-windows-x64-signed` (30日保持) に次が含まれます:
+
+* `TelephonyRunner.exe` – 署名済み CLI ランナー
+* `TelephonyVoice.vst3` – 署名済み VST3 プラグイン本体 (PE DLL)
+* `SIGNATURES.md` – 検証済み署名者とサイズ・SHA-256 の一覧
+
+Action 実行後に `Get-AuthenticodeSignature` で再度 `Valid` を確認してから Artifact 化します。
+`CERTUM_OTP_URI` はリポジトリ・workflow・ログ・Artifact に記載しないでください。漏洩した場合は
+SimplySign access の再 provisioning で無効化してください。
+
 ## コード構成
 
 ```

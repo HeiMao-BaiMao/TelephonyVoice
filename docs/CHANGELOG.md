@@ -5,6 +5,24 @@
 
 ---
 
+## 2026-12-21 (2) — 署名付き Windows リリース workflow を追加
+
+* **`.github/workflows/signed-release.yml`**: `v*` タグ push または `workflow_dispatch` で
+  配布用 `x64-release-dist` をビルド・ctest し、`TelephonyRunner.exe` と
+  `VST3/TelephonyVoice.vst3` (PE DLL) を Certum SimplySign で Authenticode 署名
+  (SHA-256 / RFC3161 タイムスタンプ) して Artifact `TelephonyVoice-windows-x64-signed` に
+  アップロードする。`.vst3` は自動判定対象外のため Action の `targets` で `authenticode` を明示。
+  Action は `Rumia-Channel/windows-certum-signin@7309c42a695ddaf95cd705eaf95a4de8bbab2a0c` に固定。
+* **署名設定**: GitHub Environment `CodeSigning` に Environment secret `CERTUM_USERNAME` /
+  `CERTUM_OTP_URI`、Environment variable `CERTUM_KEY_ID` (証明書 SHA-1 thumbprint) を置く。
+  不足時はビルド前に明示エラーで停止し、秘密値はログへ出さない。署名後に独立して
+  `Get-AuthenticodeSignature` の `Valid` を確認し、SHA-256 と署名者を `SIGNATURES.md` に記録。
+  Certum の月間署名回数を節約するため PR・通常ブランチ push では起動しない。
+* **README**: 署名 workflow のトリガー、Environment 設定、`gh` コマンド、証明書 thumbprint の
+  確認方法、成果物を追記。
+
+---
+
 ## 2026-12-21 — 通常ビルドの優先度修正（EVS Native / VST 端点 / Opus / VAD / CLI）と FX メモリ安全化
 
 * **EVS Native のビットレート/SC-VBR 初期化を修正** (`evs_api.c` / `evs_api.h`)。

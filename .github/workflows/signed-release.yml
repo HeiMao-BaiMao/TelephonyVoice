@@ -1,0 +1,128 @@
+name: Signed Windows Release
+
+# Builds the distributable (TELEPHONY_DISTRIBUTION_BUILD) Windows artefacts and
+# signs them with the Certum SimplySign cloud Code Signing certificate.
+# Signing consumes the limited monthly Certum quota, so this workflow never
+# runs for pull requests or ordinary branch pushes: trigger it from a version
+# tag (v*) or manually via workflow_dispatch only.
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: signed-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-sign:
+    name: Build and sign Windows x64 artefacts
+    runs-on: windows-latest
+    # Environment secrets (CERTUM_USERNAME, CERTUM_OTP_URI) and the
+    # environment/repository variable CERTUM_KEY_ID are read inside this job.
+    environment: CodeSigning
+    env:
+      BUILD_DIR: out/build/x64-release-dist
+    steps:
+      - name: Check signing configuration
+        shell: pwsh
+        env:
+          CERTUM_USERNAME: ${{ secrets.CERTUM_USERNAME }}
+          CERTUM_OTP_URI: ${{ secrets.CERTUM_OTP_URI }}
+          CERTUM_KEY_ID: ${{ vars.CERTUM_KEY_ID }}
+        run: |
+          $missing = @()
+          if ([string]::IsNullOrWhiteSpace($env:CERTUM_USERNAME)) { $missing += 'Environment secret CERTUM_USERNAME' }
+          if ([string]::IsNullOrWhiteSpace($env:CERTUM_OTP_URI)) { $missing += 'Environment secret CERTUM_OTP_URI' }
+          if ([string]::IsNullOrWhiteSpace($env:CERTUM_KEY_ID)) { $missing += 'Environment variable CERTUM_KEY_ID (SHA-1 certificate thumbprint)' }
+          if ($missing.Count -gt 0) {
+            Write-Host ('::error title=Signing configuration missing::Configure the CodeSigning environment: ' + ($missing -join ', '))
+            exit 1
+          }
+          Write-Host 'CodeSigning environment configuration is present.'
+
+      - name: Checkout (with submodules)
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Set up MSVC environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Configure distributable release
+        run: cmake --preset x64-release-dist
+
+      - name: Build TelephonyRunner.exe and TelephonyVoice.vst3
+        run: cmake --build out/build/x64-release-dist --parallel
+
+      - name: Test distributable release
+        run: ctest --test-dir out/build/x64-release-dist --output-on-failure
+
+      - name: Check unsigned build outputs
+        shell: pwsh
+        run: |
+          $targets = @(
+            (Join-Path $env:BUILD_DIR 'TelephonyRunner.exe'),
+            (Join-Path $env:BUILD_DIR 'VST3\TelephonyVoice.vst3')
+          )
+          foreach ($file in $targets) {
+            if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "Missing build output: $file" }
+            $item = Get-Item -LiteralPath $file
+            if ($item.Length -le 0) { throw "Empty build output: $file" }
+            Write-Host ('{0} ({1:N0} bytes)' -f $item.FullName, $item.Length)
+          }
+
+      # Pinned to the verified commit on Rumia-Channel/windows-certum-signin main.
+      # The VST3 module is a Windows DLL with a .vst3 extension, which the
+      # action's extension-based auto mode does not list, so both targets are
+      # explicitly dispatched to its Authenticode signer (signtool + timestamp).
+      - name: Sign EXE and VST3 DLL with Certum SimplySign
+        uses: Rumia-Channel/windows-certum-signin@7309c42a695ddaf95cd705eaf95a4de8bbab2a0c
+        with:
+          certum-username: ${{ secrets.CERTUM_USERNAME }}
+          certum-otp-uri: ${{ secrets.CERTUM_OTP_URI }}
+          certum-key-id: ${{ vars.CERTUM_KEY_ID }}
+          targets: |
+            authenticode::out\build\x64-release-dist\TelephonyRunner.exe
+            authenticode::out\build\x64-release-dist\VST3\TelephonyVoice.vst3
+
+      - name: Verify Authenticode signatures and stage artifacts
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stage = Join-Path $env:RUNNER_TEMP 'signed-artifacts'
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          $pairs = @(
+            @{ Source = (Join-Path $env:BUILD_DIR 'TelephonyRunner.exe'); Name = 'TelephonyRunner.exe' },
+            @{ Source = (Join-Path $env:BUILD_DIR 'VST3\TelephonyVoice.vst3'); Name = 'TelephonyVoice.vst3' }
+          )
+          $rows = @('| File | Size (bytes) | SHA-256 | Signer |', '| --- | ---: | --- | --- |')
+          foreach ($pair in $pairs) {
+            $sig = Get-AuthenticodeSignature -LiteralPath $pair.Source
+            if ($sig.Status -ne 'Valid' -or -not $sig.SignerCertificate) {
+              throw "Authenticode verification failed for $($pair.Source): $($sig.Status) $($sig.StatusMessage)"
+            }
+            $dest = Join-Path $stage $pair.Name
+            Copy-Item -LiteralPath $pair.Source -Destination $dest -Force
+            $hash = (Get-FileHash -LiteralPath $dest -Algorithm SHA256).Hash.ToLowerInvariant()
+            $size = (Get-Item -LiteralPath $dest).Length
+            $subject = $sig.SignerCertificate.Subject
+            Write-Host ('{0}: Valid signature by {1}' -f $pair.Name, $subject)
+            $rows += "| $($pair.Name) | $size | ``$hash`` | $subject |"
+          }
+          $rows | Set-Content -LiteralPath (Join-Path $stage 'SIGNATURES.md') -Encoding utf8
+          $rows | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding utf8
+
+      - name: Upload signed EXE and VST3 artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: TelephonyVoice-windows-x64-signed
+          path: ${{ runner.temp }}/signed-artifacts/*
+          if-no-files-found: error
+          retention-days: 30
